@@ -1,0 +1,165 @@
+name: Drift (reusable)
+
+# Reusable: detect force-pushes that invalidate a recorded advisor verdict.
+# Compares the head-sha marker in the PR body against the current SHA. If the
+# tree hash matches (pure rebase), no drift is reported. Caller typically
+# wires this on push to auto/**.
+#
+# Idempotency: posts at most one unresolved `<!-- drift-detected: ... -->`
+# marker per issue, and at most one unresolved
+# `<!-- drift-resolved: issue-id=<UUID> -->` marker per issue (detected-vs-
+# resolved counting).
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Identify PR for this branch
+        id: find-pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PR_JSON=$(gh pr list --head "$BRANCH" --state open \
+                    --json number,body,headRefOid --limit 1 \
+                    --repo "$REPO")
+          NUMBER=$(jq -r '.[0].number // empty' <<<"$PR_JSON")
+          if [[ -z "$NUMBER" ]]; then
+            echo "no open PR for $BRANCH — nothing to do"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BODY=$(jq -r '.[0].body // ""' <<<"$PR_JSON")
+          {
+            echo "found=true"
+            echo "number=$NUMBER"
+            echo "body<<EOF_BODY"
+            printf '%s\n' "$BODY"
+            echo "EOF_BODY"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.find-pr.outputs.found == 'true'
+        with:
+          fetch-depth: 0
+
+      - name: Detect drift and invalidate verdict
+        if: steps.find-pr.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.find-pr.outputs.number }}
+          PR_BODY: ${{ steps.find-pr.outputs.body }}
+          NEW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          ISSUE_ID=$(printf '%s\n' "$PR_BODY" \
+                     | { grep -oE '^issue:[[:space:]]*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' || true; } \
+                     | head -n1 \
+                     | sed -E 's/^issue:[[:space:]]*//')
+
+          if [[ -z "$ISSUE_ID" ]]; then
+            echo "no issue: line in PR body — cannot post drift marker; skipping"
+            exit 0
+          fi
+
+          # Marker counts for both invalidate and re-arm paths.
+          COMMENT_COUNTS=$(gh pr view "$PR_NUMBER" \
+            --repo "$REPO" \
+            --json comments 2>/dev/null \
+            | jq --arg id "$ISSUE_ID" '
+                [.comments[] | .body] |
+                {
+                  detected: (map(select(test("<!-- drift-detected: issue-id=" + $id))) | length),
+                  resolved: (map(select(test("<!-- drift-resolved: issue-id=" + $id))) | length)
+                }
+              ' 2>/dev/null || echo '{"detected":0,"resolved":0}')
+
+          DET=$(jq -r '.detected' <<<"$COMMENT_COUNTS")
+          RES=$(jq -r '.resolved' <<<"$COMMENT_COUNTS")
+
+          # Re-arm path: once drift invalidated the verdict, the first newer
+          # push posts drift-resolved so the daemon can clear open_reason=revision
+          # and make the issue dispatch-ready again with a fresh session.
+          STALE_SHA=$(printf '%s\n' "$PR_BODY" \
+                      | { grep -oE '<!-- head-sha-stale: [0-9a-f]{7,40} -->' || true; } \
+                      | head -n1 \
+                      | sed -E 's/^<!-- head-sha-stale: ([0-9a-f]+) -->$/\1/')
+          if (( DET > RES )) && [[ -n "$STALE_SHA" ]] && [[ "$NEW_SHA" != "$STALE_SHA"* ]]; then
+            COMMENT=$(printf '<!-- drift-resolved: issue-id=%s -->\n\nFollow-up push advanced `%s` to `%s` after drift invalidation. Re-arm for a fresh advisor session.' \
+                      "$ISSUE_ID" "$STALE_SHA" "$NEW_SHA")
+            gh pr comment "$PR_NUMBER" --body "$COMMENT" --repo "$REPO"
+            echo "PR #$PR_NUMBER: posted drift-resolved for $ISSUE_ID after follow-up push"
+            exit 0
+          fi
+
+          OLD_SHA=$(printf '%s\n' "$PR_BODY" \
+                    | { grep -oE '<!-- head-sha: [0-9a-f]{7,40} -->' || true; } \
+                    | head -n1 \
+                    | sed -E 's/^<!-- head-sha: ([0-9a-f]+) -->$/\1/')
+          if [[ -z "$OLD_SHA" ]]; then
+            echo "no advisor head-sha marker in PR body — nothing to invalidate"
+            exit 0
+          fi
+
+          if [[ "$NEW_SHA" == "$OLD_SHA"* ]]; then
+            echo "SHA matches recorded marker ($OLD_SHA prefix-of $NEW_SHA) — no drift"
+            exit 0
+          fi
+
+          # Pure rebase: tree hash is unchanged even though commit SHAs differ.
+          git fetch --depth=1 origin "$OLD_SHA" 2>/dev/null || true
+          OLD_TREE=$(git rev-parse "${OLD_SHA}^{tree}" 2>/dev/null || true)
+          NEW_TREE=$(git rev-parse "${NEW_SHA}^{tree}" 2>/dev/null || true)
+          if [[ -n "$OLD_TREE" && -n "$NEW_TREE" && "$OLD_TREE" == "$NEW_TREE" ]]; then
+            echo "tree hash unchanged ($OLD_TREE) — pure rebase, advisor verdict still valid"
+            exit 0
+          fi
+
+          # Idempotency: skip drift-detected repost when one unresolved
+          # drift-detected marker already exists for this issue.
+          if (( DET > RES )); then
+            echo "::error::PR #$PR_NUMBER has unresolved advisor drift for $ISSUE_ID — blocking merge until re-review"
+            exit 1
+          fi
+
+          echo "DRIFT: recorded $OLD_SHA, current $NEW_SHA — invalidating verdict"
+
+          # The body edit IS idempotent (regex replaces between fixed markers),
+          # so it's safe to run on every drift event even when the comment is
+          # suppressed. Re-running just refreshes the STALE block to the latest
+          # SHAs.
+          STALE_BLOCK=$(printf '⚠ STALE — verdict invalidated by force-push from `%s` → `%s`\n\n<!-- head-sha-stale: %s -->' \
+                        "$OLD_SHA" "$NEW_SHA" "$NEW_SHA")
+          NEW_BODY=$(PR_BODY="$PR_BODY" STALE_BLOCK="$STALE_BLOCK" python3 <<'PY'
+          import os, re, sys
+
+          body = os.environ["PR_BODY"]
+          stale = os.environ["STALE_BLOCK"]
+          m = re.search(r"(<!-- advisor-verdict-start -->)(.*)(<!-- advisor-verdict-end -->)", body, flags=re.DOTALL)
+          if not m:
+              sys.stdout.write(body)
+          else:
+              sys.stdout.write(body[:m.start(2)] + "\n\n## Advisor verdict\n\n" + stale + "\n\n" + body[m.end(2):])
+          PY
+          )
+
+          gh pr edit "$PR_NUMBER" --body "$NEW_BODY" --repo "$REPO"
+
+          COMMENT=$(printf '<!-- drift-detected: issue-id=%s -->\n\nForce-push from `%s` to `%s` after advisor approval. Verdict invalidated; the next tick will move the issue to revision.' \
+                    "$ISSUE_ID" "$OLD_SHA" "$NEW_SHA")
+          gh pr comment "$PR_NUMBER" --body "$COMMENT" --repo "$REPO"
+
+          echo "::error::Advisor verdict invalidated by content-changing drift; blocking merge until re-review."
+          exit 1

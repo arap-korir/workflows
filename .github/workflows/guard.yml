@@ -1,0 +1,80 @@
+name: Guard (reusable)
+
+# Reusable: post a ci-failed marker on auto/* PRs whose CI run did not succeed.
+#
+# The caller wires the trigger (typically `workflow_run.types: [completed]`)
+# and points at this workflow via `uses:`. The marker scanner in autopilot
+# parses the comment back to the issue and transitions to revision.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Identify PR for the completed workflow run
+        id: find-pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BRANCH="${{ github.event.workflow_run.head_branch }}"
+          CONCLUSION="${{ github.event.workflow_run.conclusion }}"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "conclusion=$CONCLUSION" >> "$GITHUB_OUTPUT"
+
+          if [[ ! "$BRANCH" == auto/* ]]; then
+            echo "not an auto/* branch — skipping"
+            echo "is_auto=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "is_auto=true" >> "$GITHUB_OUTPUT"
+
+          PR_JSON=$(gh pr list --head "$BRANCH" --state open \
+                    --json number,body --limit 1 \
+                    --repo "${{ github.repository }}")
+          NUMBER=$(jq -r '.[0].number // empty' <<<"$PR_JSON")
+          if [[ -z "$NUMBER" ]]; then
+            echo "no open PR for $BRANCH"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BODY=$(jq -r '.[0].body // ""' <<<"$PR_JSON")
+          ISSUE_ID=$(printf '%s\n' "$BODY" \
+                     | { grep -oE '^issue:[[:space:]]*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' || true; } \
+                     | head -n1 \
+                     | sed -E 's/^issue:[[:space:]]*//')
+          {
+            echo "found=true"
+            echo "number=$NUMBER"
+            echo "issue_id=$ISSUE_ID"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Post ci-failed marker on failure
+        if: >-
+          steps.find-pr.outputs.found == 'true'
+          && steps.find-pr.outputs.is_auto == 'true'
+          && steps.find-pr.outputs.conclusion != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_ID: ${{ steps.find-pr.outputs.issue_id }}
+          PR_NUMBER: ${{ steps.find-pr.outputs.number }}
+          CONCLUSION: ${{ steps.find-pr.outputs.conclusion }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ISSUE_ID" ]]; then
+            echo "PR body has no 'issue:' line — cannot post ci-failed marker"
+            exit 0
+          fi
+          COMMENT=$(printf '<!-- ci-failed: issue-id=%s -->\n\n`%s` concluded `%s` on `%s`. The next tick will move the issue to revision.' \
+                    "$ISSUE_ID" "$WORKFLOW" "$CONCLUSION" "$BRANCH")
+          gh pr comment "$PR_NUMBER" --body "$COMMENT" \
+            --repo "${{ github.repository }}"

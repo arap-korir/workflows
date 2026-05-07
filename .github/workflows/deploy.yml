@@ -1,0 +1,70 @@
+name: Deploy (reusable)
+
+# Reusable: deploy to Vercel on push to develop. Self-gates on Vercel input
+# IDs being non-empty — pass an empty string to skip. Migration push is
+# handled by migrate.yml; this workflow does NOT touch Supabase.
+
+on:
+  workflow_call:
+    inputs:
+      vercel_org_id:
+        description: Vercel team/org ID (empty = skip Vercel deploy)
+        required: false
+        type: string
+        default: ''
+      vercel_project_id:
+        description: Vercel project ID (empty = skip Vercel deploy)
+        required: false
+        type: string
+        default: ''
+      vercel_cli_version:
+        description: Pinned Vercel CLI version (npm dist-tag or semver). 'latest' permitted but discouraged.
+        required: false
+        type: string
+        default: '52.2.1'
+    secrets:
+      VERCEL_TOKEN:
+        required: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: deploy-${{ inputs.vercel_project_id || github.workflow }}
+      cancel-in-progress: false
+    steps:
+      - name: Self-gate on Vercel inputs
+        id: gate
+        run: |
+          if [[ -n "${{ inputs.vercel_org_id }}" && -n "${{ inputs.vercel_project_id }}" ]]; then
+            echo "applicable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Vercel inputs not configured — skipping deploy"
+            echo "applicable=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate Vercel secrets
+        if: steps.gate.outputs.applicable == 'true'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${VERCEL_TOKEN:-}" ]]; then
+            echo "::error::VERCEL_TOKEN secret is required when vercel_org_id and vercel_project_id are configured. Add VERCEL_TOKEN to repository secrets."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.applicable == 'true'
+
+      - name: Deploy to Vercel
+        if: steps.gate.outputs.applicable == 'true'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ inputs.vercel_org_id }}
+          VERCEL_PROJECT_ID: ${{ inputs.vercel_project_id }}
+          VERCEL_CLI_VERSION: ${{ inputs.vercel_cli_version }}
+        run: |
+          set -euo pipefail
+          npx --yes "vercel@${VERCEL_CLI_VERSION}" deploy --prod --yes --token="$VERCEL_TOKEN"

@@ -1,0 +1,455 @@
+name: Migrate (reusable)
+
+# Reusable: validate migrations on PR, apply migrations on push to develop.
+# Self-routes by github.event_name from the caller. Self-gates on the
+# presence of supabase/migrations/ — non-Supabase repos no-op cleanly.
+#
+# PR mode (event=pull_request):
+#   - Duplicate-version check (schema_migrations is keyed on version)
+#   - Filename lint (^<14digit>_<slug>.sql$)
+#   - No renames or deletes of committed migrations
+#   - Strictly-monotonic timestamps (with remote-ledger bypass for recovery PRs)
+#   - Spin up local Supabase, apply, run pgTAP if tests/ exists
+#   - Optional: ephemeral Supabase branch off prod for real-state smoke
+#
+# Push mode (event=push):
+#   - Detect migration-file changes via git diff before/after
+#   - Link prod project, push migrations
+#
+# Inputs are all optional with sensible defaults; secrets are all optional.
+# Caller passes only what applies.
+
+on:
+  workflow_call:
+    inputs:
+      migrations_path:
+        description: Path to migrations directory relative to repo root
+        required: false
+        type: string
+        default: supabase/migrations
+      tests_path:
+        description: Path to pgTAP tests directory relative to repo root
+        required: false
+        type: string
+        default: supabase/tests
+      ephemeral_branch:
+        description: >-
+          Create an ephemeral Supabase branch off prod and apply PR migrations
+          against real schema state. Requires supabase_project_ref and the
+          SUPABASE_MANAGEMENT_API_TOKEN secret. Silently skipped when prereqs
+          are unset or the project is at its branch limit.
+        required: false
+        type: boolean
+        default: true
+      supabase_project_ref:
+        description: >-
+          Production Supabase project ref. Required for push-mode deploy and
+          for ephemeral-branch validation in PR-mode.
+        required: false
+        type: string
+        default: ''
+    secrets:
+      SUPABASE_ACCESS_TOKEN:
+        description: Supabase access token used for prod link / push
+        required: false
+      SUPABASE_DB_PASSWORD:
+        description: Supabase prod DB password (some flows require it)
+        required: false
+      SUPABASE_MANAGEMENT_API_TOKEN:
+        description: Supabase Management API token for ephemeral-branch + remote-ledger lookup
+        required: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: migrate-${{ inputs.supabase_project_ref || github.workflow }}-${{ github.event_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Self-gate on migrations directory
+        id: gate
+        run: |
+          if [[ -d "${{ inputs.migrations_path }}" ]]; then
+            echo "applicable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No ${{ inputs.migrations_path }} directory — skipping"
+            echo "applicable=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ────────────────────────────────────────────────────────────────────
+      # PR mode — validation
+      # ────────────────────────────────────────────────────────────────────
+
+      - name: Check for duplicate migration versions
+        if: steps.gate.outputs.applicable == 'true' && github.event_name == 'pull_request'
+        run: |
+          dir="${{ inputs.migrations_path }}"
+          dups=$(find "$dir" -maxdepth 1 -type f -name '*.sql' -exec basename {} \; \
+            | grep -oE '^[0-9]+' \
+            | sort \
+            | uniq -d)
+          if [[ -n "$dups" ]]; then
+            echo "::error::Duplicate migration version(s) detected — schema_migrations is keyed on version, two files sharing a prefix collide on db push:"
+            while IFS= read -r v; do
+              echo "  $v"
+              find "$dir" -maxdepth 1 -type f -name "${v}_*.sql" -exec basename {} \; | sed 's/^/    /'
+            done <<< "$dups"
+            exit 1
+          fi
+          echo "No duplicate migration versions."
+
+      - name: Detect PR migration changes
+        id: pr_changed
+        if: steps.gate.outputs.applicable == 'true' && github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          if [[ -z "$BASE_SHA" || -z "$HEAD_SHA" ]]; then
+            echo "::warning::pull_request base/head SHAs unavailable; running validation"
+            {
+              echo "changed=true"
+              echo "base_sha="
+              echo "head_sha=$(git rev-parse HEAD)"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" \
+                    -- "${{ inputs.migrations_path }}/" "${{ inputs.tests_path }}/" \
+                    | wc -l | tr -d ' ')
+          if [[ "$CHANGED" -gt 0 ]]; then
+            echo "$CHANGED file(s) changed in migrations or tests"
+            changed=true
+          else
+            echo "No migration or test changes detected; skipping validation"
+            changed=false
+          fi
+          {
+            echo "changed=${changed}"
+            echo "base_sha=${BASE_SHA}"
+            echo "head_sha=${HEAD_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Lint migration filenames
+        if: steps.pr_changed.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          dir="${{ inputs.migrations_path }}"
+          failed=0
+          while IFS= read -r f; do
+            name=$(basename "$f")
+            if [[ ! "$name" =~ ^[0-9]{14}_[a-z0-9_]+\.sql$ ]]; then
+              echo "::error file=${f}::Invalid migration filename '${name}' — must match ^[0-9]{14}_[a-z0-9_]+\\.sql$"
+              failed=1
+            fi
+          done < <(find "$dir" -maxdepth 1 -type f -name '*.sql' | sort)
+          [[ $failed -eq 1 ]] && exit 1
+          echo "All migration filenames are valid."
+
+      - name: Prevent migration renames or deletes
+        if: steps.pr_changed.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          dir="${{ inputs.migrations_path }}"
+          BASE_SHA="${{ steps.pr_changed.outputs.base_sha }}"
+          HEAD_SHA="${{ steps.pr_changed.outputs.head_sha }}"
+          [[ -z "$BASE_SHA" ]] && { echo "::warning::No base SHA; skipping rename/delete guard."; exit 0; }
+          [[ -z "$HEAD_SHA" ]] && HEAD_SHA="HEAD"
+
+          offenders=$(git diff --name-status "${BASE_SHA}...${HEAD_SHA}" -- "${dir}/" \
+            | awk '$1 ~ /^(D|R[0-9]+)$/ {print $0}')
+          if [[ -n "$offenders" ]]; then
+            echo "::error::Renaming or deleting committed migration files is not allowed. Add a new migration instead."
+            while IFS= read -r line; do echo "  $line"; done <<< "$offenders"
+            exit 1
+          fi
+          echo "No migration renames/deletes detected."
+
+      - name: Query remote migration ledger
+        id: remote_ledger
+        if: steps.pr_changed.outputs.changed == 'true'
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_MANAGEMENT_API_TOKEN }}
+          PROJECT_REF: ${{ inputs.supabase_project_ref }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PROJECT_REF" ]]; then
+            echo "supabase_project_ref input not configured; remote ledger lookup disabled."
+            echo "applied_versions=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -z "$SUPABASE_ACCESS_TOKEN" ]]; then
+            echo "::warning::SUPABASE_MANAGEMENT_API_TOKEN not set; recovery-PR bypass cannot run. Non-monotonic timestamps will fail strict check."
+            echo "applied_versions=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Querying remote ledger via Management API for project $PROJECT_REF..."
+          http_code=$(curl -sS -o /tmp/ledger_response.json -w "%{http_code}" \
+            -X POST "https://api.supabase.com/v1/projects/${PROJECT_REF}/database/query" \
+            -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '{"query": "SELECT version FROM supabase_migrations.schema_migrations ORDER BY version"}')
+
+          if [[ "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
+            echo "::error::Remote ledger query failed (HTTP $http_code). Body:"
+            cat /tmp/ledger_response.json || true
+            exit 1
+          fi
+          if ! jq -e 'type == "array"' /tmp/ledger_response.json >/dev/null 2>&1; then
+            echo "::error::Remote ledger query returned a non-array response:"
+            cat /tmp/ledger_response.json || true
+            exit 1
+          fi
+
+          applied=$(jq -r '.[].version' /tmp/ledger_response.json | grep -E '^[0-9]{14}$' | sort || true)
+          if [[ -z "$applied" ]]; then
+            echo "Remote ledger returned 0 rows."
+            echo "applied_versions=" >> "$GITHUB_OUTPUT"
+          else
+            count=$(echo "$applied" | wc -l | tr -d ' ')
+            echo "Remote ledger returned ${count} applied version(s)."
+            echo "applied_versions=$(echo "$applied" | tr '\n' ' ' | sed 's/ $//')" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check monotonic migration timestamps
+        if: steps.pr_changed.outputs.changed == 'true'
+        env:
+          MIGRATIONS_DIR: ${{ inputs.migrations_path }}
+          APPLIED_VERSIONS: ${{ steps.remote_ledger.outputs.applied_versions }}
+        run: |
+          set -euo pipefail
+          dir="$MIGRATIONS_DIR"
+          BASE_SHA="${{ steps.pr_changed.outputs.base_sha }}"
+          HEAD_SHA="${{ steps.pr_changed.outputs.head_sha }}"
+          [[ -z "$BASE_SHA" ]] && { echo "::warning::No base SHA; skipping monotonic check."; exit 0; }
+          [[ -z "$HEAD_SHA" ]] && HEAD_SHA="HEAD"
+
+          mapfile -t new_files < <(git diff --diff-filter=A --name-only "${BASE_SHA}...${HEAD_SHA}" \
+            -- "${dir}/" | grep -E '^'"${dir}"'/[0-9]{14}_[a-z0-9_]+\.sql$' || true)
+          if [[ ${#new_files[@]} -eq 0 ]]; then
+            echo "No new migration files in diff; skipping monotonic check."
+            exit 0
+          fi
+
+          BASE_MAX_TS=""
+          while IFS= read -r name; do
+            [[ "$name" =~ ^([0-9]{14}) ]] || continue
+            ts="${BASH_REMATCH[1]}"
+            if [[ -z "$BASE_MAX_TS" || "$ts" > "$BASE_MAX_TS" ]]; then
+              BASE_MAX_TS="$ts"
+            fi
+          done < <(git ls-tree --name-only "$BASE_SHA" "${dir}/" 2>/dev/null \
+            | sed 's|.*/||' | grep -E '^[0-9]{14}_' || true)
+
+          if [[ -z "$BASE_MAX_TS" ]]; then
+            echo "No existing migrations in base branch; monotonic check is a no-op."
+            exit 0
+          fi
+
+          # Build applied-version table (newline-bracketed for safe substring match)
+          applied_table=$'\n'
+          if [[ -n "$APPLIED_VERSIONS" ]]; then
+            for v in $APPLIED_VERSIONS; do
+              [[ "$v" =~ ^[0-9]{14}$ ]] || continue
+              applied_table+="${v}"$'\n'
+            done
+          fi
+
+          failed=0
+          bypassed=()
+          for f in "${new_files[@]}"; do
+            name=$(basename "$f")
+            [[ "$name" =~ ^([0-9]{14})_[a-z0-9_]+\.sql$ ]] || continue
+            ts="${BASH_REMATCH[1]}"
+
+            if [[ "$applied_table" == *$'\n'"$ts"$'\n'* ]]; then
+              bypassed+=("$ts")
+              continue
+            fi
+
+            if [[ "$ts" < "$BASE_MAX_TS" || "$ts" == "$BASE_MAX_TS" ]]; then
+              echo "::error file=${f}::Non-monotonic timestamp ${ts} — all new migrations must be strictly greater than existing max ${BASE_MAX_TS}"
+              failed=1
+            fi
+          done
+
+          if [[ ${#bypassed[@]} -gt 0 ]]; then
+            echo "Bypassed monotonic check (already in remote ledger): ${bypassed[*]}"
+          fi
+          [[ $failed -eq 1 ]] && exit 1
+          echo "Migration timestamps are strictly monotonic."
+
+      - name: Setup Supabase CLI
+        if: steps.pr_changed.outputs.changed == 'true'
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Start local Supabase and apply migrations
+        if: steps.pr_changed.outputs.changed == 'true'
+        run: supabase start --exclude studio,mailpit,imgproxy,edge-runtime,logflare,vector
+
+      - name: Run pgTAP tests
+        if: steps.pr_changed.outputs.changed == 'true'
+        run: |
+          if compgen -G "${{ inputs.tests_path }}/*.sql" > /dev/null 2>&1; then
+            echo "Running pgTAP tests in ${{ inputs.tests_path }}/"
+            supabase test db
+          else
+            echo "No pgTAP tests found in ${{ inputs.tests_path }}/ — skipping"
+          fi
+
+      - name: Stop local Supabase
+        if: always() && steps.pr_changed.outputs.changed == 'true'
+        run: supabase stop --no-backup || true
+
+      # ── Ephemeral branch: apply PR migrations against prod schema state ─────
+
+      - name: Create ephemeral Supabase branch
+        id: create_branch
+        if: >-
+          steps.pr_changed.outputs.changed == 'true' &&
+          inputs.ephemeral_branch == true &&
+          inputs.supabase_project_ref != ''
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_MANAGEMENT_API_TOKEN }}
+          PROJECT_REF: ${{ inputs.supabase_project_ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [[ -z "$SUPABASE_ACCESS_TOKEN" ]]; then
+            echo "::warning::SUPABASE_MANAGEMENT_API_TOKEN not set — skipping ephemeral branch test"
+            echo "branch_id=" >> "$GITHUB_OUTPUT"
+            echo "branch_ref=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BRANCH_NAME="pr-${PR_NUMBER}-$(date -u +%s)"
+          echo "Creating ephemeral branch: $BRANCH_NAME"
+          http_code=$(curl -s -o /tmp/branch_response.json -w "%{http_code}" \
+            -X POST "https://api.supabase.com/v1/projects/${PROJECT_REF}/branches" \
+            -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"branch_name\": \"${BRANCH_NAME}\"}")
+          echo "Branch API response (HTTP $http_code):"
+          cat /tmp/branch_response.json
+          if [[ "$http_code" == "402" || "$http_code" == "429" || "$http_code" == "503" ]]; then
+            echo "::warning::Ephemeral branch skipped — project at branch limit (HTTP $http_code)"
+            echo "branch_id=" >> "$GITHUB_OUTPUT"
+            echo "branch_ref=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
+            echo "::error::Branch creation failed (HTTP $http_code)"
+            exit 1
+          fi
+          BRANCH_ID=$(jq -r '.id' /tmp/branch_response.json)
+          BRANCH_REF=$(jq -r '.project_ref' /tmp/branch_response.json)
+          if [[ -z "$BRANCH_ID" || "$BRANCH_ID" == "null" ]]; then
+            echo "::error::Could not extract branch id"
+            exit 1
+          fi
+          echo "branch_id=${BRANCH_ID}" >> "$GITHUB_OUTPUT"
+          echo "branch_ref=${BRANCH_REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for ephemeral branch to become ACTIVE
+        if: steps.create_branch.outputs.branch_id != ''
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_MANAGEMENT_API_TOKEN }}
+          PROJECT_REF: ${{ inputs.supabase_project_ref }}
+          BRANCH_ID: ${{ steps.create_branch.outputs.branch_id }}
+        run: |
+          deadline=$((SECONDS + 300))
+          while [[ $SECONDS -lt $deadline ]]; do
+            status=$(curl -s \
+              "https://api.supabase.com/v1/projects/${PROJECT_REF}/branches/${BRANCH_ID}" \
+              -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}" | jq -r '.status')
+            echo "Branch status: ${status}"
+            [[ "$status" == "ACTIVE" ]] && { echo "Branch is ACTIVE"; exit 0; }
+            sleep 15
+          done
+          echo "::error::Branch did not reach ACTIVE within 5 minutes"
+          exit 1
+
+      - name: Apply PR migrations to ephemeral branch
+        if: steps.create_branch.outputs.branch_ref != ''
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_MANAGEMENT_API_TOKEN }}
+        run: |
+          supabase link --project-ref "${{ steps.create_branch.outputs.branch_ref }}"
+          supabase db push --linked
+
+      - name: Run smoke assertions on ephemeral branch
+        if: steps.create_branch.outputs.branch_ref != ''
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_MANAGEMENT_API_TOKEN }}
+        run: |
+          if [[ -d "${{ inputs.tests_path }}" ]] && \
+             compgen -G "${{ inputs.tests_path }}/*.sql" > /dev/null 2>&1; then
+            supabase test db --linked
+          else
+            echo "No pgTAP tests in ${{ inputs.tests_path }}/ — skipping"
+          fi
+
+      - name: Delete ephemeral Supabase branch
+        if: always() && steps.create_branch.outputs.branch_id != ''
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_MANAGEMENT_API_TOKEN }}
+          PROJECT_REF: ${{ inputs.supabase_project_ref }}
+          BRANCH_ID: ${{ steps.create_branch.outputs.branch_id }}
+        run: |
+          http_code=$(curl -s -o /dev/null -w "%{http_code}" \
+            -X DELETE "https://api.supabase.com/v1/projects/${PROJECT_REF}/branches/${BRANCH_ID}" \
+            -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}")
+          if [[ "$http_code" -ge 200 && "$http_code" -lt 300 || "$http_code" == "404" ]]; then
+            echo "Branch deleted (HTTP $http_code)"
+          else
+            echo "::warning::Branch deletion returned HTTP $http_code — manual cleanup may be needed"
+          fi
+
+      # ────────────────────────────────────────────────────────────────────
+      # Push mode — deploy to prod
+      # ────────────────────────────────────────────────────────────────────
+
+      - name: Detect push migration changes
+        id: push_changed
+        if: steps.gate.outputs.applicable == 'true' && github.event_name == 'push'
+        run: |
+          BASE_SHA="${{ github.event.before }}"
+          HEAD_SHA="${{ github.event.after }}"
+          if [[ -z "$BASE_SHA" || -z "$HEAD_SHA" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No before/after SHAs available; skipping"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" \
+                    -- "${{ inputs.migrations_path }}/" | wc -l | tr -d ' ')
+          if [[ "$CHANGED" -gt 0 ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "$CHANGED migration file(s) changed; will deploy"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No migration changes detected; skipping deploy"
+          fi
+
+      - name: Setup Supabase CLI (push)
+        if: steps.push_changed.outputs.changed == 'true' && inputs.supabase_project_ref != ''
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Link Supabase project (push)
+        if: steps.push_changed.outputs.changed == 'true' && inputs.supabase_project_ref != ''
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          PROJECT_REF: ${{ inputs.supabase_project_ref }}
+        run: supabase link --project-ref "$PROJECT_REF"
+
+      - name: Push migrations to production
+        if: steps.push_changed.outputs.changed == 'true' && inputs.supabase_project_ref != ''
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: supabase db push --linked

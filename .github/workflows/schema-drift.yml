@@ -1,0 +1,119 @@
+name: Schema Drift (reusable)
+
+# Detects live Supabase schema drift vs local migrations.
+# If drift is found: opens a P1 GitHub issue (labelled fix + migration) in the
+# target repo, or appends a comment to the existing open drift issue.
+# Always exits non-zero when drift is detected so the run is itself a signal.
+#
+# Inputs:  supabase_project_ref — Supabase project to link and diff
+#          repo                 — owner/repo to file issues against (typically github.repository)
+# Secrets: SUPABASE_ACCESS_TOKEN, SUPABASE_DB_PASSWORD
+#
+# Naming note: drift.yml detects CI *verdict* drift caused by force-pushes.
+# This workflow detects *database schema* drift against the live project.
+# Different concerns; keep both files.
+
+on:
+  workflow_call:
+    inputs:
+      supabase_project_ref:
+        description: Supabase project ref to link and diff against
+        required: true
+        type: string
+      repo:
+        description: GitHub repo (owner/repo) to file drift issues against
+        required: true
+        type: string
+    secrets:
+      SUPABASE_ACCESS_TOKEN:
+        required: true
+      SUPABASE_DB_PASSWORD:
+        required: true
+
+jobs:
+  schema-drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Link Supabase project
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+          PROJECT_REF: ${{ inputs.supabase_project_ref }}
+        run: supabase link --project-ref "$PROJECT_REF"
+
+      - name: Diff schema
+        id: diff
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if ! supabase db diff --linked > diff.sql 2>diff.err; then
+            cat diff.err >&2
+            exit 1
+          fi
+          # Drift exists when there are non-blank, non-comment lines in the output.
+          if grep -qE '^\s*[^-[:space:]]' diff.sql 2>/dev/null; then
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "drift=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: File or update drift issue
+        if: steps.diff.outputs.drift == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ inputs.repo }}
+        run: |
+          set -euo pipefail
+          DATE=$(date -u +%Y-%m-%d)
+          REPO_SHORT="${REPO##*/}"
+          TITLE_PREFIX="Schema drift detected in ${REPO_SHORT}"
+          TITLE="${TITLE_PREFIX} (${DATE})"
+          DIFF_BODY=$(cat diff.sql)
+
+          # Look for an existing open drift issue (match by title prefix via jq)
+          EXISTING=$(gh issue list \
+            --repo "$REPO" \
+            --state open \
+            --search "${TITLE_PREFIX} in:title" \
+            --json number,title \
+            | jq -r --arg p "$TITLE_PREFIX" \
+              'map(select(.title | startswith($p))) | .[0].number // empty')
+
+          if [[ -n "$EXISTING" ]]; then
+            gh issue comment "$EXISTING" --repo "$REPO" \
+              --body "$(printf '### Re-detected %s\n\n```sql\n%s\n```' "$DATE" "$DIFF_BODY")"
+            echo "Appended drift comment to issue #${EXISTING}"
+          else
+            # Ensure labels exist before creating the issue (idempotent).
+            gh label create "fix"       --repo "$REPO" --color "d73a4a" --description "Bug fix"           2>/dev/null || true
+            gh label create "migration" --repo "$REPO" --color "0075ca" --description "Database migration" 2>/dev/null || true
+
+            BODY=$(printf 'Schema drift detected on %s between the live Supabase project and local migrations.\n\n```sql\n%s\n```\n\n**Action required:** review the diff and add a migration to capture the out-of-band change.' \
+              "$DATE" "$DIFF_BODY")
+            gh issue create \
+              --repo "$REPO" \
+              --title "$TITLE" \
+              --body "$BODY" \
+              --label "fix" \
+              --label "migration"
+          fi
+
+      - name: Fail on drift
+        if: steps.diff.outputs.drift == 'true'
+        run: |
+          echo "::error::Schema drift detected in ${{ inputs.repo }} — see the diff and the filed issue."
+          exit 1

@@ -1,0 +1,81 @@
+name: Conflict (reusable)
+
+# Reusable: scan open auto/* PRs and post a conflict-detected marker for any
+# in CONFLICTING state. Idempotent — skips PRs already carrying an unresolved
+# marker. Caller typically wires this on push to develop.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  conflict-detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Find and annotate CONFLICTING auto/* PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          PR_LIST=$(gh pr list \
+            --state open \
+            --json number,headRefName,body,mergeable \
+            --repo "${{ github.repository }}" \
+            --limit 100)
+
+          ANNOTATED=0
+
+          while IFS= read -r pr_json; do
+            NUMBER=$(jq -r '.number'       <<<"$pr_json")
+            BRANCH=$(jq -r '.headRefName'  <<<"$pr_json")
+            MERGEABLE=$(jq -r '.mergeable' <<<"$pr_json")
+            BODY=$(jq -r '.body // ""'     <<<"$pr_json")
+
+            [[ "$BRANCH" == auto/* ]] || continue
+            [[ "$MERGEABLE" == "CONFLICTING" ]] || continue
+
+            ISSUE_ID=$(printf '%s\n' "$BODY" \
+                       | { grep -oE '^issue:[[:space:]]*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' || true; } \
+                       | head -n1 \
+                       | sed -E 's/^issue:[[:space:]]*//')
+
+            if [[ -z "$ISSUE_ID" ]]; then
+              echo "PR #$NUMBER ($BRANCH): no issue: line in body — skipping"
+              continue
+            fi
+
+            COMMENT_COUNTS=$(gh pr view "$NUMBER" \
+              --json comments \
+              --repo "${{ github.repository }}" \
+              --jq '
+                [.comments[] | .body] |
+                {
+                  detected: (map(select(test("<!-- conflict-detected: issue-id=" + "'"$ISSUE_ID"'"))) | length),
+                  resolved: (map(select(test("<!-- conflict-resolved: issue-id=" + "'"$ISSUE_ID"'"))) | length)
+                }
+              ' 2>/dev/null || echo '{"detected":0,"resolved":0}')
+
+            DET=$(jq -r '.detected' <<<"$COMMENT_COUNTS")
+            RES=$(jq -r '.resolved' <<<"$COMMENT_COUNTS")
+
+            if (( DET > RES )); then
+              echo "PR #$NUMBER ($BRANCH): unresolved conflict-detected for $ISSUE_ID — skipping"
+              continue
+            fi
+
+            COMMENT=$(printf '<!-- conflict-detected: issue-id=%s branch=%s pr=%s -->\n\nMerge conflict detected on `%s` after push to `develop`. The next tick will create a P1 rebase sub-task.' \
+                      "$ISSUE_ID" "$BRANCH" "$NUMBER" "$BRANCH")
+            gh pr comment "$NUMBER" --body "$COMMENT" \
+              --repo "${{ github.repository }}"
+
+            echo "PR #$NUMBER ($BRANCH): posted conflict-detected marker (issue-id=$ISSUE_ID)"
+            ANNOTATED=$((ANNOTATED + 1))
+
+          done < <(jq -c '.[]' <<<"$PR_LIST")
+
+          echo "Annotated $ANNOTATED conflicting PR(s)"

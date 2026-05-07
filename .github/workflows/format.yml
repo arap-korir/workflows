@@ -1,0 +1,50 @@
+name: Format (reusable)
+
+# Reusable: run a pnpm format / lint script. Self-gates: skips if no
+# package.json or no matching script. Caller wires this on pull_request.
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: Node.js version
+        type: string
+        default: '22'
+      script:
+        description: pnpm script name to run
+        type: string
+        default: 'format:check'
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check applicability
+        id: check
+        run: |
+          if [[ ! -f package.json ]]; then
+            echo "No package.json — skipping"
+            echo "applicable=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! jq -e '.scripts["${{ inputs.script }}"]' package.json > /dev/null 2>&1; then
+            echo "No '${{ inputs.script }}' script in package.json — skipping"
+            echo "applicable=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "applicable=true" >> "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@v4
+        if: steps.check.outputs.applicable == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.applicable == 'true'
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+        if: steps.check.outputs.applicable == 'true'
+      - run: pnpm ${{ inputs.script }}
+        if: steps.check.outputs.applicable == 'true'
