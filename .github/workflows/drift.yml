@@ -48,7 +48,7 @@ jobs:
             echo "EOF_BODY"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         if: steps.find-pr.outputs.found == 'true'
         with:
           fetch-depth: 0
