@@ -67,7 +67,7 @@ jobs:
       group: migrate-${{ inputs.supabase_project_ref || github.workflow }}-${{ github.event_name }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
